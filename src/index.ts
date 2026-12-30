@@ -64,7 +64,7 @@ import {
 } from "./metrics.js";
 import { captureWaitReports, captureWorkReports, type ArtifactPathSource, type CapturedWorkReport } from "./reports.js";
 import { parseCoordination, type ImageAttachment, type ImageMimeType, type MessageMetadata, type WorkMetadata } from "./archive.js";
-import { CompressorLocalError, CompressorProviderError, CompressorRefusedError, Memory, type CompactionRequest, type Summarize } from "./memory.js";
+import { CompressorLocalError, OversizedSummaryError, CompressorProviderError, CompressorRefusedError, Memory, type CompactionRequest, type Summarize } from "./memory.js";
 import { HOST_COMPACTION_SUMMARY, hostCompactionSummaryInTurn, VIEW_DOC } from "./prompts.js";
 import { nextArchivePath, Store, StoreLeaseConflictError, type Kind, type Message } from "./store.js";
 import { boundedGateError, hostJudge, judgeWithin, sessionFallbackOf, utf8Length, type JudgeFactory, type NamedJudge } from "./system1/judge.js";
@@ -1253,6 +1253,7 @@ class OptChat {
 			// Still refused, or no distinct main model: Memory commits a source-derived stand-in for this node.
 			if (isProviderRefusal(reply)) throw new CompressorRefusedError();
 		}
+		if (reply.stopReason === "length") throw new OversizedSummaryError("Compressor output was cut off");
 		return this.summaryText(reply);
 	}
 
@@ -2318,7 +2319,7 @@ class OptChat {
 			// Shown once the compressor has run, so an idle status stays unchanged.
 			if (status.compressorCalls > 0) {
 				lines.push(
-					`compressor calls: ${status.compressorCalls}; ${status.headRetries} head retries, ${status.lengthRetries} length retries`,
+					`compressor calls: ${status.compressorCalls}; ${status.headRetries} head retries, ${status.lengthRetries} length retries, ${status.oversized} summaries waiting to be retried`,
 				);
 			}
 		}

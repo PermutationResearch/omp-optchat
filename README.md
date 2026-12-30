@@ -275,7 +275,7 @@ Short records and child pairs that already fit are free nodes. Longer records us
 
 Work uses dependency-ready queues, as the upstream specification requires. The tree is never scanned for work. A message's leaf is admitted while fewer than eight earlier leaves remain unbuilt. A merge becomes ready when both halves exist, in any order. At most eight compressor jobs run at once by default (`--optchat-jobs`).
 
-Each summary gets five shortening attempts with bounded feedback. OptChat keeps the shortest whole reply. If no attempt fits a 16 KB safety ceiling, the summary fails instead of being cut. A local failure, such as an invalid summary that exhausts these attempts, retries on the next appended message.
+Each summary gets five shortening attempts with bounded feedback. OptChat keeps the shortest whole reply. If no attempt fits a 16 KB safety ceiling, the source is summarized again in 8 KiB pieces and their complete lines are joined. If a piece also fails, the summary fails instead of being cut: it retries on the next appended message without a chat warning, and `/optchat status` counts it. Any other local failure, such as an invalid summary that exhausts these attempts, retries on the next appended message.
 
 ### Refusals
 
