@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CompressorLocalError, CompressorProviderError, CompressorRefusedError, Memory, utf8Bytes, utf8Prefix, type CompactionRequest, type MemoryOptions, type Summarize } from "../src/memory.ts";
+import { CompressorLocalError, CompressorProviderError, CompressorRefusedError, Memory, OversizedSummaryError, utf8Bytes, utf8Prefix, type CompactionRequest, type MemoryOptions, type Summarize } from "../src/memory.ts";
 import { Store, nodeKey, type Kind } from "../src/store.ts";
 import { holdTimers } from "./helpers/held-timer.ts";
 
@@ -975,13 +975,14 @@ test("five giant multilingual replies publish no node, and every request stays b
   });
   memory.append("echo", "x".repeat(20)); // "echo: " + 20 bytes: one page, over nodeBytes
 
-  // settle resolves false once the failed job is released: failure is reported before that wake.
+  // settle resolves false once the failed job is released.
   expect(await memory.settle()).toBe(false);
   // Exactly the default five attempts, then failure: no node and no sixth call.
   expect(model.calls).toHaveLength(5);
   expect(store.nodes.has(nodeKey(0, 0))).toBe(false);
-  expect(reports).toHaveLength(1);
-  expect(reports[0]).toContain("no whole summary within the 64-byte safety ceiling");
+  // The node retries by itself: /optchat status counts it and the chat is not interrupted.
+  expect(reports).toEqual([]);
+  expect(memory.status().oversized).toBe(1);
 
   const [first] = model.calls;
   model.calls.forEach((call, k) => {
@@ -2527,4 +2528,30 @@ describe("a leaf's kind prefix made by code", () => {
     await until(() => store.nodes.has(nodeKey(0, 0)), "leaf saved");
     expect(store.nodes.get(nodeKey(0, 0))?.text).toBe("echo: all three");
   });
+});
+
+test("a merge cut off twice is summarized in pieces, without a warning or lost text", async () => {
+  const store = await openStore();
+  const lines = ["a", "b"].map((c, i) => `talk: ${i} ${c.repeat(15000)}`);
+  lines.forEach((text, i) => {
+    store.append("talk", text.slice(6));
+    store.saveNode({ l: 0, i, text, size: utf8Bytes(text) });
+  });
+  const inputs: string[] = [];
+  const reports: string[] = [];
+  const summarize: Summarize = async (request) => {
+    const input = request.instruction.split("<input>\n")[1]!.replace(/\n<\/input>$/, "");
+    // Like a model that nearly copies its input, so a large merge overruns the output cap.
+    if (utf8Bytes(input) > 12_000) throw new OversizedSummaryError("cut off");
+    inputs.push(input);
+    return `part ${inputs.length} ${input.slice(0, 3000)}`;
+  };
+  const memory = new Memory(store, summarize, { nodeBytes: 16384, tries: 2, jobs: 1, report: (message) => reports.push(message) });
+  cleanups.push(() => memory.close());
+  for (let i = 0; i < 100 && !store.nodes.has(nodeKey(1, 0)); i++) await Bun.sleep(5);
+  expect(inputs.join("")).toBe(lines.join("\n"));
+  const merged = store.nodes.get(nodeKey(1, 0))!.text;
+  for (let i = 1; i <= inputs.length; i++) expect(merged).toContain(`part ${i} `);
+  expect(reports).toEqual([]);
+  expect(memory.status().oversized).toBe(0);
 });

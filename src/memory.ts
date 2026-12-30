@@ -45,6 +45,11 @@ export class CompressorProviderError extends Error {
 /** No provider failure occurred: for example, local admission denied a send or the reply contained a tool. */
 export class CompressorLocalError extends Error {}
 
+export class OversizedSummaryError extends CompressorLocalError {}
+
+/** Source bytes per piece after a cutoff: small enough that even a reply copying its piece fits the output cap. */
+const PIECE_BYTES = 8_192;
+
 interface BackoffClock {
   now(): number;
   /** Schedule one wakeup and return its cancellation function. */
@@ -549,7 +554,7 @@ export class Memory {
   private compactor: Compactor = { length: 0, parts: [], bytes: 0, pending: true };
   private readonly busy = new Map<string, Job>();
   /** Non-provider failures awaiting the next append. */
-  private readonly failed = new Map<string, ViewPart>();
+  private readonly failed = new Map<string, { part: ViewPart; oversized: boolean }>();
   private readonly reported = new Set<string>();
   /** Nodes committed as source-derived stand-ins after a terminal compressor refusal, this process. */
   private extractiveNodes = 0;
@@ -622,7 +627,7 @@ export class Memory {
     if (this.stopped) throw new Error("Memory is closed");
     const message = this.store.append(kind, text, date, metadata);
     // A new message retries local failures. Provider failures already have a timer.
-    for (const part of this.failed.values()) this.enqueue(part);
+    for (const { part } of this.failed.values()) this.enqueue(part);
     this.failed.clear();
     this.commit([...this.view, { l: 0, i: message.i }]);
     this.schedulePump();
@@ -871,6 +876,8 @@ export class Memory {
     compressorCalls: number;
     headRetries: number;
     lengthRetries: number;
+    /** Nodes whose summary overran the limit even in pieces, waiting for the next append. */
+    oversized: number;
     userRetries: number;
   } {
     return {
@@ -884,6 +891,7 @@ export class Memory {
       compressorCalls: this.compressorCalls,
       headRetries: this.headRetries,
       lengthRetries: this.lengthRetries,
+      oversized: [...this.failed.values()].filter((failure) => failure.oversized).length,
       userRetries: this.userRetries,
     };
   }
@@ -1135,8 +1143,10 @@ export class Memory {
       return;
     }
     const key = nodeKey(part.l, part.i);
-    this.failed.set(key, part);
-    if (this.reported.has(key)) return;
+    this.failed.set(key, { part, oversized: error instanceof OversizedSummaryError });
+    // The node retries by itself, its originals stay zoomable, and a turn that
+    // must wait for it says so. /optchat status counts these; do not interrupt the chat.
+    if (error instanceof OversizedSummaryError || this.reported.has(key)) return;
     this.reported.add(key);
     const width = 2 ** part.l;
     this.notify(`OptChat compaction failed at ${part.i * width}+${width}; retrying on the next appended message: ${failureDetail(error)}`);
@@ -1220,7 +1230,14 @@ export class Memory {
       const input = left && right ? `${flatten(left.text)}\n${flatten(right.text)}` : source;
       let summary: string | undefined;
       try {
-        summary = await this.summarizeLong(part, input, signal);
+        try {
+          summary = await this.summarizeLong(part, input, signal);
+        } catch (error) {
+          // Asking again for the whole node would hit the same cutoff. A source of one piece cannot be split.
+          if (!(error instanceof OversizedSummaryError) || this.stopped || signal.aborted ||
+              utf8Bytes(input) <= Math.min(PIECE_BYTES, this.pageBytes)) throw error;
+          summary = await this.summarizePieces(part, input, signal);
+        }
       } catch (error) {
         // Only a terminal compressor refusal becomes a stand-in.
         if (!(error instanceof CompressorRefusedError) || this.stopped || signal.aborted) throw error;
@@ -1327,6 +1344,45 @@ export class Memory {
     return items[0];
   }
 
+  /**
+   * Fallback for a node whose whole summary overran the output limit. Small
+   * pieces are summarized one by one and their complete lines joined; the join
+   * is reduced again while it is over the limit and still shrinking. No text
+   * is truncated: a piece that overruns fails the node.
+   */
+  private async summarizePieces(part: ViewPart, input: string, signal: AbortSignal): Promise<string | undefined> {
+    const lo = part.i * 2 ** part.l;
+    const hi = lo + 2 ** part.l - 1;
+    const info: NodeInfo = { node: part.l === 0 ? "leaf" : "merge", user: this.hasUser(lo, hi) };
+    const pieceBytes = Math.min(PIECE_BYTES, this.pageBytes);
+    let text = input;
+    do {
+      const total = utf8Bytes(text);
+      const target = Math.max(1, Math.floor(this.nodeBytes / Math.ceil(total / pieceBytes)));
+      const lines: string[] = [];
+      let offset: number | null = 0;
+      while (offset !== null) {
+        if (this.stopped || signal.aborted) return undefined;
+        const page = readTextPage(text, offset, pieceBytes);
+        const line = await this.compact(
+          chat([]),
+          `Compaction: compress part ${lines.length + 1}, source bytes ${page.offset} to ${page.next ?? total} of ${total}, into one line of at most ${target} bytes. Other parts are summarized separately: keep only what this part states.\n<input>\n${page.text}\n</input>`,
+          { lo, hi },
+          signal,
+          info,
+        );
+        if (line === undefined) return undefined;
+        lines.push(line);
+        offset = page.next;
+      }
+      text = lines.join(" ");
+      if (utf8Bytes(text) >= total) {
+        throw new OversizedSummaryError("Summaries of the parts are no shorter than their source");
+      }
+    } while (utf8Bytes(text) > this.summaryLimit);
+    return part.l === 0 ? withKind(text, this.store.messages[part.i]!.kind) : text;
+  }
+
   /** Whether any message from `lo` to `hi`, inclusive, was written by the user. */
   private hasUser(lo: number, hi: number): boolean {
     for (let i = lo; i <= hi && i < this.store.messages.length; i++) {
@@ -1422,7 +1478,19 @@ export class Memory {
     for (let attempt = 0; attempt < this.tries; attempt++) {
       if (this.stopped || signal.aborted) return undefined;
       const meta: CompactionRequest["meta"] = { node: info.node, attempt: attempt + 1, retry };
-      const reply = (await this.callCompressor({ context, instruction, feedback, meta }, signal)).trim();
+      let reply: string;
+      try {
+        reply = (await this.callCompressor({ context, instruction, feedback, meta }, signal)).trim();
+      } catch (error) {
+        // A provider may exhaust its output allowance even when the visible
+        // text fits. Never persist or replay a fragment as a whole candidate.
+        if (!(error instanceof OversizedSummaryError)) throw error;
+        if (attempt + 1 === this.tries) break;
+        this.lengthRetries++;
+        retry = "length";
+        feedback = [{ reply: "…", instruction: "Output cut off. Rewrite the complete summary in half the requested space." }];
+        continue;
+      }
       if (this.stopped || signal.aborted) return undefined;
       if (!reply) throw new Error("Compactor returned an empty summary");
       const head = replyHead(reply, own);
@@ -1469,7 +1537,7 @@ export class Memory {
     }
     if (flawed !== undefined) return flawed;
     if (!shortest && refused) throw new CompressorRefusedError();
-    if (!shortest) throw new Error(`Compactor returned no whole summary within the ${this.summaryLimit}-byte safety ceiling`);
+    if (!shortest) throw new OversizedSummaryError(`Compactor returned no whole summary within the ${this.summaryLimit}-byte safety ceiling`);
     return shortest.text;
   }
 
